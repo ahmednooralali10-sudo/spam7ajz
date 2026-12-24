@@ -1,25 +1,20 @@
 #!/usr/bin/env python3
 """
-FF OB56 Squad Invite API — Render-ready
-=======================================
-- POST /q6?uid=TARGET_UID   (squad_size=5, count=50/session)
-- GET  /status              (حالة الـ workers)
-- GET  /health              (Render health check — يرد فوراً)
-- GET  /                    (معلومات)
-
-ملفات مطلوبة:
-  - account.txt  (uid:password سطر لكل حساب)
-  - requirements.txt
-
-Render Start Command:
-  gunicorn api:app --workers 1 --threads 4 --timeout 600 --bind 0.0.0.0:$PORT
+FF OB56 Invite Website + API (Render Ready)
+===========================================
+GET  /            -> موقع لإدخال UID وإرسال الطلب
+POST /send        -> يبدأ الطلب فوراً (uid, count, squad_size)
+GET  /job/<id>    -> حالة الطلب
+GET  /status      -> حالة الحسابات
+GET  /health      -> Health Check فوري لـ Render
+POST /q6?uid=...  -> متوافق مع API القديم
 """
 
 import os, sys, json, time, socket, random, urllib3, uuid, threading, queue
 import requests
 from Crypto.Util.Padding import pad
 from Crypto.Cipher import AES
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -126,7 +121,7 @@ def GeneRaTePk(Pk, N, K, V):
 def Ua():
     return random.choice(['4.0.18P6','4.0.19P7','4.0.20P1','4.1.0P3','4.1.5P2','4.2.1P8','4.2.3P1','5.0.1B2','5.0.2P4','5.1.0P1','5.2.0B1','5.2.5P3','5.3.0B1','5.3.2P2','5.4.0P1','5.4.3B2','5.5.0P1','5.5.2P3'])
 
-# ============== OB56 Login Builders ==============
+# ============== Login Builders ==============
 def build_majorlogin_payload(open_id, access_token, platform, client_version, gld=False):
     device_id = f"Google|{uuid.uuid4()}"
     client_ip = f"{random.randint(103,223)}.{random.randint(10,250)}.{random.randint(10,250)}.{random.randint(10,250)}"
@@ -195,7 +190,7 @@ def GeT_AccEss(uid, password):
         if "error" in J: return None
         return {"access_token": J.get("access_token"), "open_id": J.get("open_id")}
     except Exception as e:
-        print(f"[auth] err: {e}"); return None
+        print(f"[auth] err: {e}", flush=True); return None
 
 def InspectToken(access_token):
     url = f"https://100067.connect.garena.com/oauth/token/inspect?token={access_token}"
@@ -228,7 +223,7 @@ def MajorLogin(Payload):
                           headers=h, data=Payload, verify=False, timeout=15)
         return R.content if R.status_code in (200, 201) and R.content else None
     except Exception as e:
-        print(f"[MajorLogin] err: {e}"); return None
+        print(f"[MajorLogin] err: {e}", flush=True); return None
 
 def GeTLoginDaTa(client_url, payload, jwt):
     h = _headers(jwt); h["Host"] = "clientbp.ppmainecoonghj.com"
@@ -237,7 +232,7 @@ def GeTLoginDaTa(client_url, payload, jwt):
                           headers=h, data=payload, verify=False, timeout=15)
         return R.content if R.status_code == 200 and R.content else None
     except Exception as e:
-        print(f"[GetLoginData] err: {e}"); return None
+        print(f"[GetLoginData] err: {e}", flush=True); return None
 
 def _gv(fields, n):
     v = fields.get(n)
@@ -364,16 +359,12 @@ class SessionThread(threading.Thread):
         squad_size = cmd.get("squad_size", 5)
         rq = cmd.get("result")
 
-        sent = 0
-        accepted = 0
+        sent = 0; accepted = 0
         try:
-            # 1) فتح سكواد جديد
             self.sock.sendall(OpenSq(self.key, self.iv))
             time.sleep(0.3)
-            # 2) تحويل السكواد لـ 5 لاعبين
             self.sock.sendall(ChSq(squad_size, self.uid, self.key, self.iv))
             time.sleep(0.5)
-            # 3) إرسال الدعوات
             pkt = SendSq(self.uid, target, self.key, self.iv)
             self.sock.settimeout(1.0)
             for _ in range(count):
@@ -477,7 +468,6 @@ class BotWorker(threading.Thread):
         ]
         for s in self.sessions: s.start()
 
-        # انتظر ready (بحد أقصى 25 ثانية)
         for _ in range(250):
             if any(s.ready for s in self.sessions): break
             time.sleep(0.1)
@@ -531,7 +521,6 @@ class BotWorker(threading.Thread):
 
 # ============== Accounts Loader ==============
 def load_accounts():
-    # ابحث في نفس مجلد الملف، أو الجذر الحالي
     candidates = [
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "account.txt"),
         os.path.join(os.getcwd(), "account.txt"),
@@ -555,19 +544,19 @@ def load_accounts():
         print(f"[accounts] read err: {e}", flush=True)
     return accounts
 
-# ============== Flask API ==============
+# ============== Flask + Workers ==============
 app = Flask(__name__)
 workers = []
+_jobs = {}
+_jobs_lock = threading.Lock()
 _workers_started = threading.Event()
 _start_lock = threading.Lock()
 
 def _start_workers_bg():
-    """يبدأ الـ workers في الخلفية — بدون حجب البورت"""
     with _start_lock:
         if _workers_started.is_set():
             return
         _workers_started.set()
-
     def _run():
         accounts = load_accounts()
         if not accounts:
@@ -578,30 +567,198 @@ def _start_workers_bg():
             w.start()
             workers.append(w)
         print(f"[main] started {len(accounts)} worker(s)", flush=True)
-
     threading.Thread(target=_run, daemon=True, name="workers-init").start()
 
+def _run_invite_job(job_id, target, count, squad_size):
+    try:
+        deadline = time.time() + 90
+        ready = []
+        while time.time() < deadline:
+            ready = [w for w in workers if w.state.get("ready")]
+            if ready: break
+            time.sleep(1)
+        if not ready:
+            with _jobs_lock:
+                _jobs[job_id].update({"status": "error", "error": "لا توجد حسابات جاهزة — تحقق من account.txt أو اللوق"})
+            return
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "running"
+            _jobs[job_id]["workers"] = len(ready)
+        results = {}
+        threads = []
+        timeout = count * 2 + 120
+        for w in ready:
+            rq = queue.Queue()
+            w.cmd_queue.put({
+                "type": "invite", "target": target,
+                "count": count, "squad_size": squad_size, "result": rq
+            })
+            def collector(w=w, rq=rq):
+                try: results[str(w.idx)] = rq.get(timeout=timeout)
+                except queue.Empty: results[str(w.idx)] = {"ok": False, "error": "timeout"}
+            t = threading.Thread(target=collector, daemon=True); t.start(); threads.append(t)
+        for t in threads: t.join()
+        total_sent = sum(r.get("sent", 0) for r in results.values())
+        total_acc = sum(r.get("accepted", 0) for r in results.values())
+        with _jobs_lock:
+            _jobs[job_id].update({
+                "status": "done",
+                "sent": total_sent, "accepted": total_acc,
+                "results": results
+            })
+    except Exception as e:
+        with _jobs_lock:
+            _jobs[job_id].update({"status": "error", "error": str(e)})
+
+# ============== HTML Website ==============
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FF Squad Invite</title>
+<style>
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  body { margin:0; min-height:100vh; background:#0b1020; color:#e8eefc; display:flex; align-items:center; justify-content:center; padding:18px; }
+  .card { width:100%; max-width:460px; background:#141b33; border:1px solid #24325c; border-radius:20px; padding:22px; box-shadow:0 20px 60px rgba(0,0,0,.45); }
+  h1 { margin:0 0 6px; font-size:22px; text-align:center; }
+  p.sub { margin:0 0 18px; text-align:center; color:#9fb0d9; font-size:13px; }
+  label { display:block; margin:12px 0 6px; font-size:13px; color:#b8c6ea; }
+  input { width:100%; padding:13px 14px; border-radius:12px; border:1px solid #2d3c6b; background:#0f1630; color:#fff; font-size:16px; outline:none; }
+  input:focus { border-color:#5b8cff; }
+  .row { display:flex; gap:10px; }
+  .row > div { flex:1; }
+  button { width:100%; margin-top:18px; padding:14px; border:none; border-radius:12px; background:linear-gradient(135deg,#3b82f6,#8b5cf6); color:#fff; font-size:16px; font-weight:700; cursor:pointer; }
+  button:disabled { opacity:.55; cursor:not-allowed; }
+  .status { margin-top:16px; padding:12px; border-radius:12px; background:#0f1630; border:1px solid #24325c; font-size:13px; line-height:1.7; white-space:pre-wrap; }
+  .badge { display:inline-block; padding:3px 10px; border-radius:99px; font-size:12px; font-weight:700; }
+  .ok { background:#0f3d2e; color:#4ade80; }
+  .warn { background:#3d2f0f; color:#fbbf24; }
+  .err { background:#3d1515; color:#f87171; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🔥 دعوات سكواد OB56</h1>
+  <p class="sub">أدخل UID الهدف واضغط إرسال — تتم الدعوات على 5 لاعبين</p>
+
+  <div id="botStatus" class="status">جاري فحص حالة الحسابات...</div>
+
+  <form id="form">
+    <label>UID الهدف</label>
+    <input id="uid" type="text" inputmode="numeric" placeholder="مثال: 11877711994" required>
+
+    <div class="row">
+      <div>
+        <label>عدد الدعوات (لكل جلسة)</label>
+        <input id="count" type="number" value="15" min="1" max="100">
+      </div>
+      <div>
+        <label>حجم السكواد</label>
+        <select id="squad" style="width:100%;padding:13px;border-radius:12px;border:1px solid #2d3c6b;background:#0f1630;color:#fff;font-size:16px;">
+          <option value="5" selected>5 لاعبين</option>
+          <option value="4">4 لاعبين</option>
+          <option value="3">3 لاعبين</option>
+          <option value="2">2 لاعبين</option>
+        </select>
+      </div>
+    </div>
+
+    <button id="sendBtn" type="submit">🚀 إرسال الدعوات</button>
+  </form>
+
+  <div id="result" class="status" style="display:none;"></div>
+</div>
+
+<script>
+const uidEl = document.getElementById('uid');
+const countEl = document.getElementById('count');
+const squadEl = document.getElementById('squad');
+const btn = document.getElementById('sendBtn');
+const botStatusEl = document.getElementById('botStatus');
+const resultEl = document.getElementById('result');
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/status', {cache:'no-store'});
+    const j = await r.json();
+    const ready = j.workers ? j.workers.filter(w => w.ready).length : 0;
+    const total = j.total || 0;
+    if (ready > 0) {
+      botStatusEl.innerHTML = `الحسابات الجاهزة: <span class="badge ok">${ready}/${total}</span>`;
+      btn.disabled = false;
+    } else if (total === 0) {
+      botStatusEl.innerHTML = `الحالة: <span class="badge err">لا توجد حسابات في account.txt</span>`;
+      btn.disabled = true;
+    } else {
+      botStatusEl.innerHTML = `جاري تسجيل دخول الحسابات... <span class="badge warn">${ready}/${total}</span>`;
+      btn.disabled = true;
+      setTimeout(refreshStatus, 2500);
+    }
+  } catch(e) {
+    botStatusEl.innerHTML = `تعذر الاتصال بالخادم، إعادة المحاولة...`;
+    setTimeout(refreshStatus, 3000);
+  }
+}
+
+document.getElementById('form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const uid = uidEl.value.trim();
+  const count = parseInt(countEl.value || '15');
+  const squad = parseInt(squadEl.value || '5');
+  if (!/^\d+$/.test(uid)) { alert('UID غير صحيح'); return; }
+  btn.disabled = true;
+  btn.textContent = '⏳ جاري الإرسال...';
+  resultEl.style.display = 'block';
+  resultEl.textContent = 'يتم الآن تجهيز السكواد وإرسال الدعوات...';
+
+  try {
+    const resp = await fetch(`/send?uid=${encodeURIComponent(uid)}&count=${count}&squad_size=${squad}`, {method:'POST'});
+    const data = await resp.json();
+    if (!data.ok) {
+      resultEl.innerHTML = `<span class="badge err">خطأ</span>\n${data.error || 'فشل'}`;
+      btn.disabled = false; btn.textContent = '🚀 إرسال الدعوات';
+      return;
+    }
+    const jobId = data.job_id;
+    const poll = async () => {
+      try {
+        const jr = await fetch('/job/' + jobId, {cache:'no-store'});
+        const jd = await jr.json();
+        if (jd.status === 'done') {
+          resultEl.innerHTML = `<span class="badge ok">تم</span>\nتم الإرسال: ${jd.sent || 0}\nتم القبول: ${jd.accepted || 0}`;
+          btn.disabled = false; btn.textContent = '🚀 إرسال الدعوات';
+        } else if (jd.status === 'error') {
+          resultEl.innerHTML = `<span class="badge err">فشل</span>\n${jd.error || ''}`;
+          btn.disabled = false; btn.textContent = '🚀 إرسال الدعوات';
+        } else {
+          resultEl.textContent = `جاري الإرسال... (الحالة: ${jd.status})`;
+          setTimeout(poll, 1500);
+        }
+      } catch(e) {
+        setTimeout(poll, 2000);
+      }
+    };
+    poll();
+  } catch(e) {
+    resultEl.innerHTML = `<span class="badge err">فشل الاتصال</span>\n${e}`;
+    btn.disabled = false; btn.textContent = '🚀 إرسال الدعوات';
+  }
+});
+
+refreshStatus();
+</script>
+</body>
+</html>"""
 
 @app.route("/")
 def home():
-    return jsonify(
-        name="FF OB56 Squad Invite API",
-        endpoint="POST /q6?uid=TARGET_UID",
-        options={
-            "count": "1-100 per session (default 50)",
-            "squad_size": "1-5 (default 5 → يحوّل السكواد لـ 5 لاعبين)"
-        },
-        health="/health",
-        status="/status"
-    )
-
+    return Response(HTML_PAGE, mimetype="text/html")
 
 @app.route("/health")
 def health():
-    """Render health check — يرد فوراً بدون انتظار"""
     ready = sum(1 for w in workers if w.state.get("ready"))
     return jsonify(ok=True, workers=len(workers), ready=ready), 200
-
 
 @app.route("/status")
 def status():
@@ -616,68 +773,43 @@ def status():
         } for w in workers]
     )
 
+@app.route("/send", methods=["POST", "GET"])
+def send():
+    uid = request.args.get("uid")
+    if not uid and request.is_json:
+        body = request.get_json(silent=True) or {}
+        uid = body.get("uid")
+    if not uid or not str(uid).isdigit():
+        return jsonify(ok=False, error="uid required"), 400
+    uid = str(uid).strip()
+    try: count = int(request.args.get("count", 15))
+    except: return jsonify(ok=False, error="invalid count"), 400
+    count = max(1, min(100, count))
+    try: squad = int(request.args.get("squad_size", 5))
+    except: return jsonify(ok=False, error="invalid squad_size"), 400
+    squad = max(1, min(5, squad))
+
+    job_id = uuid.uuid4().hex[:12]
+    with _jobs_lock:
+        _jobs[job_id] = {"status": "queued", "uid": uid, "count": count, "squad_size": squad}
+    threading.Thread(target=_run_invite_job, args=(job_id, uid, count, squad), daemon=True).start()
+    return jsonify(ok=True, job_id=job_id)
+
+@app.route("/job/<job_id>")
+def job(job_id):
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+    if not j:
+        return jsonify(ok=False, error="job not found"), 404
+    return jsonify(ok=True, **j)
 
 @app.route("/q6", methods=["POST", "GET"])
 def q6():
-    # UID من query (?uid=) أو من JSON body
-    target = request.args.get("uid")
-    if not target and request.is_json:
-        body = request.get_json(silent=True) or {}
-        target = body.get("uid")
-    if not target or not str(target).isdigit():
-        return jsonify(ok=False, error="uid required, e.g. POST /q6?uid=123456789"), 400
-    target = str(target).strip()
+    return send()
 
-    # count per session (افتراضي 50)
-    try: count = int(request.args.get("count", 50))
-    except: return jsonify(ok=False, error="invalid count"), 400
-    if not 1 <= count <= 100:
-        return jsonify(ok=False, error="count must be 1-100"), 400
-
-    # squad size (افتراضي 5)
-    try: squad_size = int(request.args.get("squad_size", 5))
-    except: return jsonify(ok=False, error="invalid squad_size"), 400
-    if not 1 <= squad_size <= 5:
-        return jsonify(ok=False, error="squad_size must be 1-5"), 400
-
-    if not workers:
-        return jsonify(ok=False, error="workers starting, retry in 30s"), 503
-
-    ready = [w for w in workers if w.state.get("ready")]
-    if not ready:
-        return jsonify(ok=False, error="workers not ready yet, retry in 30s"), 503
-
-    results = {}
-    threads = []
-    timeout = count * 2 + 90
-
-    for w in ready:
-        rq = queue.Queue()
-        w.cmd_queue.put({
-            "type": "invite", "target": target,
-            "count": count, "squad_size": squad_size, "result": rq
-        })
-        def collector(w=w, rq=rq):
-            try: results[str(w.idx)] = rq.get(timeout=timeout)
-            except queue.Empty: results[str(w.idx)] = {"ok": False, "error": "timeout"}
-        t = threading.Thread(target=collector); t.start(); threads.append(t)
-
-    for t in threads: t.join()
-
-    all_ok = all(r.get("ok") for r in results.values())
-    return jsonify(
-        ok=all_ok,
-        target=target,
-        squad_size=squad_size,
-        count_per_session=count,
-        results=results
-    ), (200 if all_ok else 207)
-
-
-# ============== Startup (يشتغل عند الاستيراد من gunicorn) ==============
 _start_workers_bg()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))
-    print(f"[API] dev mode → http://0.0.0.0:{port}", flush=True)
+    print(f"[API] http://0.0.0.0:{port}", flush=True)
     app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
