@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """
-FF OB56 Squad Invite API
-========================
-- POST /q6?uid=123456789   → يحوّل السكواد لـ 5 لاعبين + يرسل 50 دعوة لكل session
-- Optional: &count=50 (لكل session، افتراضي 50)
-- GET  /status             → حالة كل worker
-- GET  /                   → معلومات
+FF OB56 Squad Invite API — Render-ready
+=======================================
+- POST /q6?uid=TARGET_UID   (squad_size=5, count=50/session)
+- GET  /status              (حالة الـ workers)
+- GET  /health              (Render health check — يرد فوراً)
+- GET  /                    (معلومات)
 
-Put accounts in account.txt (uid:password, one per line)
+ملفات مطلوبة:
+  - account.txt  (uid:password سطر لكل حساب)
+  - requirements.txt
+
+Render Start Command:
+  gunicorn api:app --workers 1 --threads 4 --timeout 600 --bind 0.0.0.0:$PORT
 """
 
 import os, sys, json, time, socket, random, urllib3, uuid, threading, queue
@@ -326,7 +331,7 @@ class SessionThread(threading.Thread):
             try:
                 self._connect()
                 self.ready = True
-                print(f"[{self.tag}] connected {self.host}:{self.port}")
+                print(f"[{self.tag}] connected {self.host}:{self.port}", flush=True)
                 while self.ready:
                     try:
                         cmd = self.cmd_queue.get(timeout=1)
@@ -338,7 +343,7 @@ class SessionThread(threading.Thread):
                         except:
                             self.ready = False
             except Exception as e:
-                print(f"[{self.tag}] err: {e}")
+                print(f"[{self.tag}] err: {e}", flush=True)
             finally:
                 self._close()
                 time.sleep(3)
@@ -365,10 +370,10 @@ class SessionThread(threading.Thread):
             # 1) فتح سكواد جديد
             self.sock.sendall(OpenSq(self.key, self.iv))
             time.sleep(0.3)
-            # 2) تحويل السكواد لـ 5 لاعبين (أو الحجم المطلوب)
+            # 2) تحويل السكواد لـ 5 لاعبين
             self.sock.sendall(ChSq(squad_size, self.uid, self.key, self.iv))
             time.sleep(0.5)
-            # 3) إرسال الدعوات (spam loop مع كشف الرد)
+            # 3) إرسال الدعوات
             pkt = SendSq(self.uid, target, self.key, self.iv)
             self.sock.settimeout(1.0)
             for _ in range(count):
@@ -416,7 +421,7 @@ class BotWorker(threading.Thread):
                     except queue.Empty:
                         continue
             except Exception as e:
-                print(f"[w{self.idx}] err: {e}")
+                print(f"[w{self.idx}] err: {e}", flush=True)
             finally:
                 self._close()
                 time.sleep(5)
@@ -481,7 +486,7 @@ class BotWorker(threading.Thread):
             "ready": True, "account_uid": account_id,
             "name": player_name, "region": region,
         }
-        print(f"[w{self.idx}] ready: {player_name} | {account_id} | {region}")
+        print(f"[w{self.idx}] ready: {player_name} | {account_id} | {region}", flush=True)
 
     def _handle(self, cmd):
         if cmd.get("type") != "invite": return
@@ -526,7 +531,16 @@ class BotWorker(threading.Thread):
 
 # ============== Accounts Loader ==============
 def load_accounts():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "account.txt")
+    # ابحث في نفس مجلد الملف، أو الجذر الحالي
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "account.txt"),
+        os.path.join(os.getcwd(), "account.txt"),
+        "/app/account.txt",
+    ]
+    path = next((p for p in candidates if os.path.exists(p)), None)
+    if not path:
+        print("[accounts] account.txt not found in:", candidates, flush=True)
+        return []
     accounts = []
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -536,12 +550,72 @@ def load_accounts():
                 uid, pw = line.split(":", 1)
                 uid, pw = uid.strip(), pw.strip()
                 if uid and pw: accounts.append((uid, pw))
-    except OSError: pass
+        print(f"[accounts] loaded {len(accounts)} from {path}", flush=True)
+    except OSError as e:
+        print(f"[accounts] read err: {e}", flush=True)
     return accounts
 
 # ============== Flask API ==============
 app = Flask(__name__)
 workers = []
+_workers_started = threading.Event()
+_start_lock = threading.Lock()
+
+def _start_workers_bg():
+    """يبدأ الـ workers في الخلفية — بدون حجب البورت"""
+    with _start_lock:
+        if _workers_started.is_set():
+            return
+        _workers_started.set()
+
+    def _run():
+        accounts = load_accounts()
+        if not accounts:
+            print("[main] No accounts in account.txt", flush=True)
+            return
+        for i, (uid, pw) in enumerate(accounts):
+            w = BotWorker(uid, pw, i)
+            w.start()
+            workers.append(w)
+        print(f"[main] started {len(accounts)} worker(s)", flush=True)
+
+    threading.Thread(target=_run, daemon=True, name="workers-init").start()
+
+
+@app.route("/")
+def home():
+    return jsonify(
+        name="FF OB56 Squad Invite API",
+        endpoint="POST /q6?uid=TARGET_UID",
+        options={
+            "count": "1-100 per session (default 50)",
+            "squad_size": "1-5 (default 5 → يحوّل السكواد لـ 5 لاعبين)"
+        },
+        health="/health",
+        status="/status"
+    )
+
+
+@app.route("/health")
+def health():
+    """Render health check — يرد فوراً بدون انتظار"""
+    ready = sum(1 for w in workers if w.state.get("ready"))
+    return jsonify(ok=True, workers=len(workers), ready=ready), 200
+
+
+@app.route("/status")
+def status():
+    return jsonify(
+        ok=True, total=len(workers),
+        workers=[{
+            "index": w.idx,
+            "uid": w.state.get("account_uid"),
+            "name": w.state.get("name"),
+            "region": w.state.get("region"),
+            "ready": w.state.get("ready", False),
+        } for w in workers]
+    )
+
 
 @app.route("/q6", methods=["POST", "GET"])
 def q6():
@@ -567,11 +641,11 @@ def q6():
         return jsonify(ok=False, error="squad_size must be 1-5"), 400
 
     if not workers:
-        return jsonify(ok=False, error="no workers"), 503
+        return jsonify(ok=False, error="workers starting, retry in 30s"), 503
 
     ready = [w for w in workers if w.state.get("ready")]
     if not ready:
-        return jsonify(ok=False, error="no workers ready"), 503
+        return jsonify(ok=False, error="workers not ready yet, retry in 30s"), 503
 
     results = {}
     threads = []
@@ -599,62 +673,11 @@ def q6():
         results=results
     ), (200 if all_ok else 207)
 
-@app.route("/status")
-def status():
-    return jsonify(
-        ok=True, total=len(workers),
-        workers=[{
-            "index": w.idx,
-            "uid": w.state.get("account_uid"),
-            "name": w.state.get("name"),
-            "region": w.state.get("region"),
-            "ready": w.state.get("ready", False),
-        } for w in workers]
-    )
 
-@app.route("/")
-def home():
-    return jsonify(
-        name="FF OB56 Squad Invite API",
-        endpoint="POST /q6?uid=TARGET_UID",
-        options={
-            "count": "1-100 per session (default 50)",
-            "squad_size": "1-5 (default 5 → يحوّل السكواد لـ 5 لاعبين)"
-        },
-        status="/status"
-    )
-
-# ============== Main ==============
-def main():
-    accounts = load_accounts()
-    if not accounts:
-        print("[main] No accounts in account.txt (format: uid:password)")
-        sys.exit(1)
-
-    print(f"[main] Starting {len(accounts)} worker(s)...")
-    for i, (uid, pw) in enumerate(accounts):
-        w = BotWorker(uid, pw, i)
-        w.start()
-        workers.append(w)
-
-    print("[main] Waiting for workers to connect...")
-    start = time.time()
-    while time.time() - start < 60:
-        ready = sum(1 for w in workers if w.state.get("ready"))
-        if ready == len(workers): break
-        if ready > 0 and time.time() - start > 15: break
-        time.sleep(1)
-
-    port = int(os.environ.get("PORT", "5000"))
-    print(f"\n[API] Listening on http://0.0.0.0:{port}")
-    print(f"[API] POST /q6?uid=TARGET_UID  (squad_size=5, 50 invites/session)")
-    print(f"[API] GET  /status\n")
-
-    try:
-        app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
-    except KeyboardInterrupt:
-        print("\n[main] shutdown")
-        for w in workers: w._close()
+# ============== Startup (يشتغل عند الاستيراد من gunicorn) ==============
+_start_workers_bg()
 
 if __name__ == "__main__":
-    main()
+    port = int(os.environ.get("PORT", "5000"))
+    print(f"[API] dev mode → http://0.0.0.0:{port}", flush=True)
+    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
